@@ -11,11 +11,11 @@ import type { GlobeMethods } from 'react-globe.gl';
 const TILE = (z: number, x: number, y: number) =>
   `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
 
-const SHOW_BELOW = 0.62; // mulai terlihat di bawah ketinggian ini
-const FULL_BELOW = 0.36; // terlihat penuh di bawah ketinggian ini
+const SHOW_BELOW = 1.1; // mulai terlihat di bawah ketinggian ini (begitu mulai zoom)
+const FULL_BELOW = 0.7; // terlihat penuh jauh sebelum pindah ke peta 2D (0.28)
 const PATCH_ALT = 0.00025;
 const GRID = 48;
-const MAX_TILES_SIDE = 7;
+const MAX_TILES_SIDE = 10;
 
 const D2R = Math.PI / 180;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -123,6 +123,7 @@ export class DetailLayer {
   private raf = 0;
   private disposed = false;
   private visible = false;
+  private order = 2;
   private onVisible: (v: boolean) => void;
 
   constructor(g: GlobeMethods, shared: Uniforms, onVisible: (v: boolean) => void) {
@@ -169,12 +170,18 @@ export class DetailLayer {
     }
 
     let anyVisible = false;
+    const live = this.patches.find((p) => !p.dying);
+    const liveReady = !!live && live.fade >= 1;
     for (const p of [...this.patches]) {
-      p.fade = clamp(p.fade + (p.dying ? -dt / 0.5 : dt / 0.45), 0, 1);
+      if (!p.dying) p.fade = clamp(p.fade + dt / 0.45, 0, 1);
+      // yang lama baru dilepas setelah yang baru tampil penuh → tidak ada kedip burem
+      if (p.dying && (liveReady || !live)) {
+        this.destroy(p);
+        continue;
+      }
       p.mat.uniforms.opacity!.value = p.fade * altOpacity;
       p.mesh.visible = p.fade * altOpacity > 0.002;
-      if (p.mesh.visible && !p.dying) anyVisible = true;
-      if (p.dying && p.fade <= 0) this.destroy(p);
+      if (p.mesh.visible) anyVisible = true;
     }
     const vis = anyVisible && altOpacity > 0.3;
     if (vis !== this.visible) {
@@ -196,7 +203,7 @@ export class DetailLayer {
     try {
       const lat = clamp(pov.lat, -80, 80);
       const lng = pov.lng;
-      const spanKm = clamp(pov.altitude * 6371 * 2.6, 60, 3000);
+      const spanKm = clamp(pov.altitude * 6371 * 1.2, 60, 6000);
       const halfLat = spanKm / 2 / 111.2;
       const halfLng = halfLat / Math.max(0.2, Math.cos(lat * D2R));
       const lat0 = clamp(lat - halfLat, -84, 84);
@@ -304,7 +311,7 @@ export class DetailLayer {
         side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.renderOrder = 2;
+      mesh.renderOrder = this.order++;
       mesh.frustumCulled = false;
       this.g.scene().add(mesh);
 
