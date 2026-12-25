@@ -25,6 +25,8 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
+  maximumScale: 1,
+  userScalable: false, // zoom hanya untuk globe & peta, bukan halaman
   viewportFit: 'cover', // isi area notch; dipadukan dengan utilitas pt-safe / pb-safe
   themeColor: '#070716',
 };

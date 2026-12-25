@@ -24,7 +24,8 @@ const NIGHT_TEXTURE = `${TEX}/earth-night.jpg`;
 
 const DEFAULT_POV = { lat: -2.5, lng: 117, altitude: 2.2 }; // Indonesia
 const ENTER_MAP_ALTITUDE = 0.28;
-const CITY_SNAP_KM = 400;
+const CITY_SNAP_KM = 150; // hanya kota yang benar-benar di tengah layar
+const TAP_RADIUS_PX = 24;
 
 // Shader siang/malam: tekstur siang di sisi yang terkena matahari, lampu kota di sisi malam.
 const vertexShader = /* glsl */ `
@@ -176,6 +177,40 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
   // Penanda kota berupa elemen HTML: selalu tajam di layar retina
   const markerEls = useRef(new Map<string, HTMLDivElement>());
   const flyRef = useRef<(c: City) => void>(() => {});
+
+  // Label kota yang bertabrakan disembunyikan (titiknya tetap ada), lalu muncul lagi begitu ada ruang saat di-zoom
+  const hiddenLabels = useRef(new Set<string>());
+  const labelTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const journeysRef = useRef(journeys);
+  journeysRef.current = journeys;
+  const layoutLabels = useCallback(() => {
+    const g = globeRef.current;
+    if (!g) return;
+    const hidden = hiddenLabels.current;
+    const j = useWorld.getState().journey;
+    const goal = j.playing ? journeysRef.current[j.who][j.index]?.key : undefined; // kota tujuan journey selalu terbaca
+    const rank = (c: City) => (c.key === goal ? 1e6 : 0) + (c.status === 'visited' ? 1e3 : 0) + Math.min(c.count, 999);
+    const placed: { l: number; r: number; t: number; b: number }[] = [];
+    const order = [...citiesRef.current].sort((a, b) => rank(b) - rank(a) || a.key.localeCompare(b.key));
+    for (const c of order) {
+      const label = markerEls.current.get(c.key)?.querySelector<HTMLElement>('.olw-marker__label');
+      if (!label || label.parentElement!.style.opacity === '0') continue;
+      const p = g.getScreenCoords(c.lat, c.lng, 0.0008);
+      // label yang sedang tersembunyi butuh sedikit ruang lebih untuk muncul → tidak kedip bolak-balik
+      const pad = hidden.has(c.key) ? 6 : 1;
+      const half = label.offsetWidth / 2 + pad;
+      const box = { l: p.x - half, r: p.x + half, t: p.y + 13 - pad, b: p.y + 13 + label.offsetHeight + pad };
+      const clash = placed.some((o) => box.l < o.r && box.r > o.l && box.t < o.b && box.b > o.t);
+      if (clash) hidden.add(c.key);
+      else {
+        hidden.delete(c.key);
+        placed.push(box);
+      }
+      label.classList.toggle('is-off', clash);
+    }
+  }, []);
+  useEffect(() => () => clearTimeout(labelTimer.current), []);
+
   const updateMarkers = useCallback((pov: { lat: number; lng: number; altitude: number }) => {
     // Sudut cakrawala yang terlihat dari ketinggian kamera
     const horizon = (Math.acos(1 / (1 + pov.altitude)) * 180) / Math.PI - 3;
@@ -185,9 +220,13 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
       const dist = haversineKm(pov, c) / 111.195; // km → derajat
       const visible = dist < horizon;
       el.style.opacity = visible ? '1' : '0';
-      el.style.pointerEvents = visible ? 'auto' : 'none';
     }
-  }, []);
+    // cukup ±8x per detik, dan selalu sekali lagi setelah kamera berhenti
+    labelTimer.current ??= setTimeout(() => {
+      labelTimer.current = undefined;
+      layoutLabels();
+    }, 120);
+  }, [layoutLabels]);
 
   const makeMarker = useCallback((d: object) => {
     const c = d as City;
@@ -212,13 +251,34 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
     if (variant === 'ilhan') el.style.setProperty('--who', PEOPLE.ilhan.color!);
     else if (variant === 'nadya') el.style.setProperty('--who', PEOPLE.nadya.color!);
     else if (ring) el.style.setProperty('--who', ring);
-    el.innerHTML = `<span class="olw-marker__dot"></span><span class="olw-marker__label"></span>`;
+    el.innerHTML = `<span class="olw-marker__dot"></span><span class="olw-marker__label${hiddenLabels.current.has(c.key) ? ' is-off' : ''}"></span>`;
     (el.querySelector('.olw-marker__label') as HTMLSpanElement).textContent = c.name;
-    el.onclick = (e) => {
-      e.stopPropagation();
-      flyRef.current(c);
-    };
     return el;
+  }, []);
+
+  // Penanda tidak menerima sentuhan (pointer-events: none) supaya semua jari sampai ke kanvas dan
+  // cubit tetap terbaca dua jari. Tap pada kota dicari dari jarak ke titik terdekat.
+  const downRef = useRef<{ x: number; y: number; multi: boolean } | null>(null);
+  const onPointerDownCapture = useCallback((e: React.PointerEvent) => {
+    if (e.isPrimary) downRef.current = { x: e.clientX, y: e.clientY, multi: false };
+    else if (downRef.current) downRef.current.multi = true;
+  }, []);
+  const onTap = useCallback((e: React.MouseEvent) => {
+    const d = downRef.current;
+    if (!d || d.multi || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) return;
+    let best: City | null = null;
+    let bestPx = TAP_RADIUS_PX;
+    for (const c of citiesRef.current) {
+      const el = markerEls.current.get(c.key);
+      if (!el || !el.isConnected || el.style.opacity === '0') continue;
+      const r = el.getBoundingClientRect();
+      const px = Math.hypot(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2));
+      if (px < bestPx) {
+        best = c;
+        bestPx = px;
+      }
+    }
+    if (best) flyRef.current(best);
   }, []);
 
   // ── masuk ke peta 2D ──
@@ -262,7 +322,10 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
     if (!g) return;
     // Batasi pixel ratio agar ringan di iPhone (layar 3x)
     g.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    if (!detailRef.current) detailRef.current = new DetailLayer(g, material.uniforms, setDetailOn);
+    if (!detailRef.current) {
+      detailRef.current = new DetailLayer(g, material.uniforms, setDetailOn);
+      g.renderer().domElement.addEventListener('webglcontextrestored', () => detailRef.current?.reset());
+    }
 
     const c = controls();
     if (c) {
@@ -273,9 +336,11 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
       c.addEventListener('start', () => {
         clearTimeout(gestureTimer.current);
         gestureRef.current = true;
+        detailRef.current?.setGesture(true);
         if (useWorld.getState().journey.playing) useWorld.getState().stopJourney();
       });
       c.addEventListener('end', () => {
+        detailRef.current?.setGesture(false);
         // beri waktu untuk efek "meluncur" (damping) setelah jari diangkat
         clearTimeout(gestureTimer.current);
         gestureTimer.current = setTimeout(() => (gestureRef.current = false), 450);
@@ -401,6 +466,7 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
 
   return (
     <>
+    <div onPointerDownCapture={onPointerDownCapture} onClick={onTap}>
     <Globe
       ref={globeRef}
       width={size.w}
@@ -445,6 +511,7 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
       arcAltitudeAutoScale={0.45}
       arcsTransitionDuration={600}
     />
+    </div>
     <p
       className={`pointer-events-none fixed right-3 top-[calc(env(safe-area-inset-top)+4.25rem)] z-10 text-[9px] font-medium tracking-tight text-cream-50/45 transition-opacity duration-500 ${
         detailOn && mode === 'globe' ? 'opacity-100' : 'opacity-0'

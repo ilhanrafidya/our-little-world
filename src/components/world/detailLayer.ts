@@ -16,6 +16,9 @@ const FULL_BELOW = 0.7; // terlihat penuh jauh sebelum pindah ke peta 2D (0.28)
 const PATCH_ALT = 0.00025;
 const GRID = 48;
 const MAX_TILES_SIDE = 10;
+const FREE_ABOVE = 1.6; // di atas ini potongan tidak mungkin terlihat → lepas dari memori
+const CALM_MS = 160; // jeda tanpa gerakan zoom cepat sebelum memuat/menempel potongan baru saat dicubit
+const MAX_HOLD_MS = 1500; // potongan yang sudah siap tidak ditahan lebih lama dari ini
 
 const D2R = Math.PI / 180;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -118,7 +121,10 @@ export class DetailLayer {
   private shared: Uniforms;
   private patches: Patch[] = [];
   private pov: Pov | null = null;
-  private building = false;
+  private job: { pov: Pov; spanKm: number; ctrl: AbortController } | null = null;
+  private gesture = false;
+  private lastFast = 0; // terakhir kali ketinggian berubah cepat
+  private refAlt = 0;
   private lastCheck = 0;
   private raf = 0;
   private disposed = false;
@@ -144,11 +150,31 @@ export class DetailLayer {
   /** dipanggil setiap kamera berubah */
   update(pov: Pov) {
     this.pov = pov;
+    if (Math.abs(pov.altitude / (this.refAlt || pov.altitude) - 1) > 0.03 || !this.refAlt) {
+      this.refAlt = pov.altitude;
+      this.lastFast = performance.now();
+    }
+  }
+
+  /** jari sedang menyentuh globe → tunda kerja berat (unduh & kirim tekstur) sampai gerakannya tenang */
+  setGesture(on: boolean) {
+    this.gesture = on;
+  }
+
+  /** WebGL sempat hilang (iOS membersihkan memori) → buang semua potongan, nanti dimuat ulang */
+  reset() {
+    this.job?.ctrl.abort();
+    for (const p of [...this.patches]) this.destroy(p);
+  }
+
+  private calm(now: number) {
+    return !this.gesture || now - this.lastFast > CALM_MS;
   }
 
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.job?.ctrl.abort();
     for (const p of this.patches) this.destroy(p);
     this.patches = [];
   }
@@ -158,15 +184,18 @@ export class DetailLayer {
     const altOpacity = pov ? 1 - smooth(FULL_BELOW, SHOW_BELOW, pov.altitude) : 0;
 
     // perlu potongan baru? (diperiksa ±4x per detik)
-    if (pov && pov.altitude < SHOW_BELOW && !this.building && now - this.lastCheck > 250) {
+    if (pov && now - this.lastCheck > 250) {
       this.lastCheck = now;
+      // unduhan untuk area/ketinggian yang sudah jauh terlewat → batalkan
+      const j = this.job;
+      if (j && (pov.altitude > SHOW_BELOW * 1.15 || outdated({ ...j.pov, alt: j.pov.altitude, spanKm: j.spanKm }, pov, 1.35)))
+        j.ctrl.abort();
       const cur = this.patches.find((p) => !p.dying);
-      const needs =
-        !cur ||
-        distKm(cur, pov) > cur.spanKm * 0.2 ||
-        pov.altitude < cur.alt * 0.55 ||
-        pov.altitude > cur.alt * 1.9;
-      if (needs) void this.build(pov);
+      if (pov.altitude > FREE_ABOVE) {
+        for (const p of [...this.patches]) this.destroy(p);
+      } else if (pov.altitude < SHOW_BELOW && !this.job && (!cur || (outdated(cur, pov) && this.calm(now)))) {
+        void this.build(pov);
+      }
     }
 
     let anyVisible = false;
@@ -199,11 +228,14 @@ export class DetailLayer {
   }
 
   private async build(pov: Pov) {
-    this.building = true;
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    const job = { pov, spanKm: clamp(pov.altitude * 6371 * 1.2, 60, 6000), ctrl };
+    this.job = job;
     try {
       const lat = clamp(pov.lat, -80, 80);
       const lng = pov.lng;
-      const spanKm = clamp(pov.altitude * 6371 * 1.2, 60, 6000);
+      const { spanKm } = job;
       const halfLat = spanKm / 2 / 111.2;
       const halfLng = halfLat / Math.max(0.2, Math.cos(lat * D2R));
       const lat0 = clamp(lat - halfLat, -84, 84);
@@ -242,20 +274,31 @@ export class DetailLayer {
           if (ty < 0 || ty >= n) continue;
           const wx = ((tx % n) + n) % n;
           jobs.push(
-            loadImage(TILE(z, wx, ty)).then((img) => {
-              if (img) ctx.drawImage(img, (tx - x0) * 256, (ty - y0) * 256);
+            loadImage(TILE(z, wx, ty), signal).then((img) => {
+              if (img && !signal.aborted) ctx.drawImage(img, (tx - x0) * 256, (ty - y0) * 256);
             }),
           );
         }
       }
       await Promise.all(jobs);
-      if (this.disposed) return;
+      // mengirim tekstur besar ke GPU bisa menahan satu frame → tunggu cubitannya tenang dulu
+      const ready = performance.now();
+      while (!signal.aborted && !this.calm(performance.now()) && performance.now() - ready < MAX_HOLD_MS) await nextFrame();
+      if (this.disposed || signal.aborted) {
+        canvas.width = canvas.height = 0;
+        return;
+      }
 
       const tex = new THREE.CanvasTexture(canvas);
       tex.anisotropy = Math.min(8, (this.g.renderer() as THREE.WebGLRenderer).capabilities.getMaxAnisotropy());
       tex.generateMipmaps = true;
       tex.minFilter = THREE.LinearMipmapLinearFilter;
       tex.needsUpdate = true;
+      // setelah masuk GPU, salinan di canvas tidak dipakai lagi (iOS punya batas total memori canvas)
+      tex.onUpdate = () => {
+        tex.onUpdate = null;
+        canvas.width = canvas.height = 0;
+      };
 
       // geometri: grid lat/lng, UV mengikuti proyeksi Mercator potongan
       const pos: number[] = [];
@@ -318,10 +361,19 @@ export class DetailLayer {
       for (const p of this.patches) p.dying = true;
       this.patches.push({ mesh, mat, tex, lat, lng, alt: pov.altitude, spanKm, fade: 0, dying: false });
     } finally {
-      this.building = false;
+      if (this.job === job) this.job = null;
     }
   }
 }
+
+/** Potongan sudah tidak cocok untuk posisi kamera? `slack` > 1 = lebih longgar. */
+function outdated(p: { lat: number; lng: number; alt: number; spanKm: number }, pov: Pov, slack = 1) {
+  return (
+    distKm(p, pov) > p.spanKm * 0.2 * slack || pov.altitude < (p.alt * 0.55) / slack || pov.altitude > p.alt * 1.9 * slack
+  );
+}
+
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
 
 function distKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
   const dLat = (b.lat - a.lat) * D2R;
@@ -330,12 +382,23 @@ function distKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }
   return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-function loadImage(url: string): Promise<HTMLImageElement | null> {
+function loadImage(url: string, signal: AbortSignal): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
+    if (signal.aborted) return resolve(null);
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.decoding = 'async';
     const t = setTimeout(() => resolve(null), 8000);
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t);
+        img.onload = img.onerror = null;
+        img.src = '';
+        resolve(null);
+      },
+      { once: true },
+    );
     img.onload = () => {
       clearTimeout(t);
       resolve(img);

@@ -163,7 +163,9 @@ export const useWorld = create<WorldState>((set, get) => ({
   setNotifyOpen: (notifyOpen) => set({ notifyOpen }),
 
   // ── data ──
-  setMemories: (memories) => set({ memories }),
+  // data sama persis → jangan ganti referensi (kalau diganti, Play Journey mengulang dari awal)
+  setMemories: (memories) =>
+    set((s) => (s.memories && JSON.stringify(s.memories) === JSON.stringify(memories) ? s : { memories })),
   upsertMemory: (memory) =>
     set((s) => {
       const list = s.memories ?? [];

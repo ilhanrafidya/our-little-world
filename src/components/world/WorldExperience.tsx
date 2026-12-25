@@ -144,7 +144,7 @@ export default function WorldExperience({ initialMemories }: { initialMemories: 
       {/* Layer Peta 2D */}
       {mapMounted && (
         <motion.div
-          className="absolute inset-0 isolate z-[1]"
+          className={`absolute inset-0 isolate z-[1] ${isGlobe ? 'olw-layer-off' : ''}`}
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: isGlobe ? 0 : 1, scale: isGlobe ? 0.9 : 1 }}
           transition={{ duration: 0.7, ease: EASE }}
