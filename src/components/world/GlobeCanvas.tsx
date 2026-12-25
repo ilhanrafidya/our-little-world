@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Globe, { type GlobeMethods } from 'react-globe.gl';
 import * as THREE from 'three';
-import { haversineKm, nearestCity, type Arc, type City } from '@/lib/geo';
+import { haversineKm, type Arc, type City } from '@/lib/geo';
+import { mapTarget, prefetchMap } from '@/lib/map-tiles';
 import { subsolarPoint } from '@/lib/sun';
 import type { ThemeTokens } from '@/lib/theme';
 import type { MemoryWho } from '@/types/memory';
@@ -24,7 +25,8 @@ const NIGHT_TEXTURE = `${TEX}/earth-night.jpg`;
 
 const DEFAULT_POV = { lat: -2.5, lng: 117, altitude: 2.2 }; // Indonesia
 const ENTER_MAP_ALTITUDE = 0.28;
-const CITY_SNAP_KM = 150; // hanya kota yang benar-benar di tengah layar
+const CITY_SNAP_PX = 90; // sejauh ini dari jari, zoom dianggap menuju kota itu
+const OPEN_MAP_ZOOM = 7; // skala peta yang sama dengan pemandangan globe di ketinggian ENTER_MAP_ALTITUDE
 const TAP_RADIUS_PX = 24;
 
 // Shader siang/malam: tekstur siang di sisi yang terkena matahari, lampu kota di sisi malam.
@@ -259,7 +261,40 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
   // Penanda tidak menerima sentuhan (pointer-events: none) supaya semua jari sampai ke kanvas dan
   // cubit tetap terbaca dua jari. Tap pada kota dicari dari jarak ke titik terdekat.
   const downRef = useRef<{ x: number; y: number; multi: boolean } | null>(null);
+  const fingers = useRef(new Map<number, { x: number; y: number }>());
+  const onPointerMoveCapture = useCallback((e: React.PointerEvent) => {
+    if (fingers.current.has(e.pointerId)) fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }, []);
+  const onPointerEndCapture = useCallback((e: React.PointerEvent) => {
+    fingers.current.delete(e.pointerId);
+  }, []);
+  /** Tujuan zoom: kota terdekat dari titik tengah kedua jari, atau titik itu sendiri kalau tidak ada kota. */
+  const zoomGoal = useCallback((lat: number, lng: number) => {
+    const g = globeRef.current!;
+    const pts = [...fingers.current.values()];
+    const at =
+      pts.length >= 2
+        ? { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 }
+        : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    let city: City | null = null;
+    let bestPx = CITY_SNAP_PX;
+    for (const c of citiesRef.current) {
+      if (markerEls.current.get(c.key)?.style.opacity === '0') continue;
+      const p = g.getScreenCoords(c.lat, c.lng, 0.0008);
+      const px = Math.hypot(p.x - at.x, p.y - at.y);
+      if (px < bestPx) {
+        city = c;
+        bestPx = px;
+      }
+    }
+    if (city) return { cityKey: city.key, center: [city.lat, city.lng] as [number, number], bounds: city.bounds };
+    const spot = g.toGlobeCoords(at.x, at.y) ?? { lat, lng };
+    return { center: [spot.lat, spot.lng] as [number, number], zoom: OPEN_MAP_ZOOM };
+  }, []);
+
   const onPointerDownCapture = useCallback((e: React.PointerEvent) => {
+    if (e.isPrimary) fingers.current.clear();
+    fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (e.isPrimary) downRef.current = { x: e.clientX, y: e.clientY, multi: false };
     else if (downRef.current) downRef.current.multi = true;
   }, []);
@@ -291,6 +326,9 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
       const c = controls();
       if (c) c.autoRotate = false;
       g.pointOfView({ lat: city.lat, lng: city.lng, altitude: 0.25 }, 1000);
+      // gambar peta diunduh selagi globe terbang ke kota
+      const to = mapTarget({ center: [city.lat, city.lng], bounds: city.bounds });
+      prefetchMap(to.center, to.zoom);
       setTimeout(() => {
         enterMap({ cityKey: city.key, center: [city.lat, city.lng], bounds: city.bounds });
         busyRef.current = false;
@@ -300,28 +338,37 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
   );
   flyRef.current = flyIntoCity;
 
+  const prefetchAt = useRef(0);
   const onZoom = useCallback(
     ({ lat, lng, altitude }: { lat: number; lng: number; altitude: number }) => {
       (material.uniforms.globeRotation!.value as THREE.Vector2).set(lng, lat);
       updateMarkers({ lat, lng, altitude });
       detailRef.current?.update({ lat, lng, altitude });
-      if (busyRef.current || !gestureRef.current || modeRef.current !== 'globe' || altitude > ENTER_MAP_ALTITUDE) return;
+      if (busyRef.current || !gestureRef.current || modeRef.current !== 'globe') return;
+      const now = performance.now();
+      if (altitude > ENTER_MAP_ALTITUDE) {
+        // hampir masuk peta → mulai unduh gambar tujuan
+        if (altitude < 0.55 && now - prefetchAt.current > 300) {
+          prefetchAt.current = now;
+          const to = mapTarget(zoomGoal(lat, lng));
+          prefetchMap(to.center, to.zoom);
+        }
+        return;
+      }
       gestureRef.current = false;
 
       busyRef.current = true;
-      const city = nearestCity(lat, lng, citiesRef.current, CITY_SNAP_KM);
-      if (city) enterMap({ cityKey: city.key, center: [city.lat, city.lng], bounds: city.bounds });
-      else enterMap({ center: [lat, lng], zoom: 11 });
+      enterMap(zoomGoal(lat, lng));
       setTimeout(() => (busyRef.current = false), 800);
     },
-    [enterMap, material, updateMarkers],
+    [enterMap, material, updateMarkers, zoomGoal],
   );
 
   const onGlobeReady = useCallback(() => {
     const g = globeRef.current;
     if (!g) return;
-    // Batasi pixel ratio agar ringan di iPhone (layar 3x)
-    g.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // iPhone layarnya 3x: 2.5 sudah tampak tajam, tanpa membebani GPU seperti 3x penuh
+    g.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.5));
     if (!detailRef.current) {
       detailRef.current = new DetailLayer(g, material.uniforms, setDetailOn);
       g.renderer().domElement.addEventListener('webglcontextrestored', () => detailRef.current?.reset());
@@ -336,11 +383,9 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
       c.addEventListener('start', () => {
         clearTimeout(gestureTimer.current);
         gestureRef.current = true;
-        detailRef.current?.setGesture(true);
         if (useWorld.getState().journey.playing) useWorld.getState().stopJourney();
       });
       c.addEventListener('end', () => {
-        detailRef.current?.setGesture(false);
         // beri waktu untuk efek "meluncur" (damping) setelah jari diangkat
         clearTimeout(gestureTimer.current);
         gestureTimer.current = setTimeout(() => (gestureRef.current = false), 450);
@@ -377,7 +422,7 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
 
     if (mode === 'map') {
       gestureRef.current = false;
-      const t = setTimeout(() => g.pauseAnimation(), 750);
+      const t = setTimeout(() => g.pauseAnimation(), 2800); // setelah globe pasti sudah tertutup peta
       return () => clearTimeout(t);
     }
 
@@ -466,7 +511,13 @@ export default function GlobeCanvas({ cities, arcs, journeys, theme, showRoutes,
 
   return (
     <>
-    <div onPointerDownCapture={onPointerDownCapture} onClick={onTap}>
+    <div
+      onPointerDownCapture={onPointerDownCapture}
+      onPointerMoveCapture={onPointerMoveCapture}
+      onPointerUpCapture={onPointerEndCapture}
+      onPointerCancelCapture={onPointerEndCapture}
+      onClick={onTap}
+    >
     <Globe
       ref={globeRef}
       width={size.w}

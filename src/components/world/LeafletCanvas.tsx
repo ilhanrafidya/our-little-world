@@ -7,6 +7,7 @@ import { AttributionControl, MapContainer, Marker, TileLayer, useMap, useMapEven
 import type { Memory, MemoryStatus, MemoryWho } from '@/types/memory';
 import { PEOPLE } from '@/lib/people';
 import { TILE_ATTRIBUTION, TILE_URL, type ThemeTokens } from '@/lib/theme';
+import { mapTarget, prefetchMap, startZoom } from '@/lib/map-tiles';
 import { useWorld } from '@/store/world-store';
 
 /**
@@ -49,15 +50,30 @@ function Controller({ visible }: { visible: boolean }) {
   useEffect(() => {
     if (!request) return;
     map.invalidateSize();
-    map.setView(request.center, request.bounds ? 10 : Math.max((request.zoom ?? 13) - 2, 3), { animate: false });
-    const t = setTimeout(() => {
-      if (request.bounds) {
-        map.flyToBounds(request.bounds, { padding: [70, 70], maxZoom: 16, duration: 1.1 });
-      } else {
-        map.flyTo(request.center, request.zoom ?? 13, { duration: 1.1 });
-      }
-    }, 60);
-    return () => clearTimeout(t);
+    const to = mapTarget(request);
+    prefetchMap(to.center, to.zoom);
+    map.setView(to.center, startZoom(to.zoom), { animate: false });
+
+    // Globe baru dilepas setelah gambar peta ada, supaya tidak pernah ada layar kosong di antaranya
+    let tiles: L.GridLayer | undefined;
+    map.eachLayer((l) => {
+      if (l instanceof L.GridLayer) tiles = l;
+    });
+    let land: ReturnType<typeof setTimeout> | undefined;
+    const reveal = () => {
+      clearTimeout(limit);
+      tiles?.off('load', reveal);
+      useWorld.getState().setMapReady(request.nonce);
+      land = setTimeout(() => map.flyTo(to.center, to.zoom, { duration: 1.1 }), 60);
+    };
+    const limit = setTimeout(reveal, 1800); // sinyal jelek → jangan menunggu selamanya
+    if (tiles?.isLoading()) tiles.on('load', reveal);
+    else reveal();
+    return () => {
+      clearTimeout(limit);
+      clearTimeout(land);
+      tiles?.off('load', reveal);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.nonce]);
 
@@ -99,7 +115,7 @@ export default function LeafletCanvas({ memories, theme, visible }: LeafletCanva
   return (
     <MapContainer
       center={initial?.center ?? [-6.2, 106.8]}
-      zoom={initial?.zoom ?? 12}
+      zoom={initial?.zoom ?? 5}
       minZoom={2}
       maxZoom={19}
       zoomControl={false}
@@ -112,6 +128,9 @@ export default function LeafletCanvas({ memories, theme, visible }: LeafletCanva
         url={TILE_URL}
         attribution={TILE_ATTRIBUTION}
         maxZoom={19}
+        // bawaan di HP: gambar baru dimuat setelah jari berhenti → tepi peta kosong saat digeser
+        updateWhenIdle={false}
+        keepBuffer={3}
         // OSM mensyaratkan header Referer pada request tile
         referrerPolicy="strict-origin-when-cross-origin"
       />

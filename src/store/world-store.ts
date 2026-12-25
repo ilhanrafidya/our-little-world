@@ -71,6 +71,9 @@ interface WorldState {
   /** posisi terakhir peta 2D — untuk animasi "terbang keluar" & titik tengah pemilih lokasi */
   mapView: { lat: number; lng: number; zoom: number } | null;
   mapRequest: MapRequest | null;
+  /** nonce permintaan terakhir yang gambar petanya sudah siap tampil */
+  mapReady: number;
+  setMapReady: (nonce: number) => void;
   selectedMemoryId: string | null;
   journey: JourneyState;
   editor: EditorState;
@@ -148,6 +151,8 @@ export const useWorld = create<WorldState>((set, get) => ({
   focusCityKey: null,
   mapView: null,
   mapRequest: null,
+  mapReady: 0,
+  setMapReady: (mapReady) => set({ mapReady }),
   selectedMemoryId: null,
   journey: IDLE_JOURNEY,
   editor: { open: false, mode: 'create', memoryId: null, picking: false },

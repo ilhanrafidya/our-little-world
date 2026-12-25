@@ -111,8 +111,20 @@ export default function WorldExperience({ initialMemories }: { initialMemories: 
   // Leaflet baru di-mount saat pertama kali masuk peta, lalu dipertahankan
   const [mapMounted, setMapMounted] = useState(false);
   useEffect(() => {
-    if (mode === 'map') setMapMounted(true);
+    if (mode === 'map') return setMapMounted(true);
+    // siapkan peta di belakang layar, supaya masuk pertama kali tidak menunggu kode Leaflet
+    const t = setTimeout(() => setMapMounted(true), 2500);
+    return () => clearTimeout(t);
   }, [mode]);
+
+  // Globe tetap terlihat sampai gambar peta benar-benar siap
+  const mapReady = useWorld((s) => s.mapReady);
+  const mapNonce = useWorld((s) => s.mapRequest?.nonce ?? 0);
+  const [mapShown, setMapShown] = useState(false);
+  useEffect(() => {
+    if (mode !== 'map') setMapShown(false);
+    else if (mapNonce > 0 && mapReady === mapNonce) setMapShown(true);
+  }, [mode, mapReady, mapNonce]);
 
   const cssVars = {
     '--accent': tokens.accent,
@@ -133,7 +145,7 @@ export default function WorldExperience({ initialMemories }: { initialMemories: 
       <motion.div
         className="absolute inset-0 isolate z-0"
         initial={false}
-        animate={{ opacity: isGlobe ? 1 : 0, scale: isGlobe ? 1 : 1.3 }}
+        animate={{ opacity: mapShown ? 0 : 1, scale: mapShown ? 1.3 : 1 }}
         transition={{ duration: 0.7, ease: EASE }}
         style={{ pointerEvents: isGlobe ? 'auto' : 'none' }}
         aria-hidden={!isGlobe}
@@ -146,7 +158,7 @@ export default function WorldExperience({ initialMemories }: { initialMemories: 
         <motion.div
           className={`absolute inset-0 isolate z-[1] ${isGlobe ? 'olw-layer-off' : ''}`}
           initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: isGlobe ? 0 : 1, scale: isGlobe ? 0.9 : 1 }}
+          animate={{ opacity: mapShown ? 1 : 0, scale: mapShown ? 1 : 0.9 }}
           transition={{ duration: 0.7, ease: EASE }}
           style={{ pointerEvents: isGlobe ? 'none' : 'auto' }}
           aria-hidden={isGlobe}
